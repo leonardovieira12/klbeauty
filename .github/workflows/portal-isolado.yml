@@ -1,0 +1,72 @@
+name: Homologação isolada do KL Portal
+on:
+  push:
+    branches: ['homologacao/portal-isolado-20261218']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build e testes incorporados à imagem
+        run: docker build -t kl-portal-homologacao .
+      - name: Banco PostgreSQL descartável
+        run: |
+          docker network create kl-homologacao
+          docker run -d --name kl-test-db --network kl-homologacao -e POSTGRES_PASSWORD=Fixture-only-db-123456 postgres:17-bookworm
+          for i in $(seq 1 60); do
+            if docker exec kl-test-db pg_isready -U postgres; then exit 0; fi
+            sleep 2
+          done
+          exit 1
+      - name: Inicialização sob limite de memória e CPU
+        run: |
+          docker run -d --name kl-test-portal --network kl-homologacao --memory=160m --memory-swap=160m --cpus=0.20 -p 127.0.0.1:18090:10000 \
+            -e DATABASE_URL=postgresql://postgres:Fixture-only-db-123456@kl-test-db:5432/postgres \
+            -e DATABASE_SSL=disable -e APP_URL=https://portal.test -e PORT=10000 \
+            -e ADMIN_EMAIL=legacy@qa.test -e ADMIN_PASSWORD=Legacy-fixture-123456 \
+            -e KLS_ADMIN_USER=legacy -e KLS_ADMIN_PASSWORD=Market-fixture-123456 \
+            -e SUPERADMIN_EMAIL=root@qa.test -e SUPERADMIN_PASSWORD=Root-fixture-123456 \
+            kl-portal-homologacao
+          for i in $(seq 1 90); do
+            if curl --max-time 4 -fsS http://127.0.0.1:18090/healthz; then exit 0; fi
+            sleep 2
+          done
+          exit 1
+      - name: Requisições simultâneas e verificação dos três módulos
+        run: |
+          python3 - <<'PY'
+          import concurrent.futures, http.client, json
+          routes = ['/', '/beauty/', '/mercado/', '/admin/', '/healthz']
+          def check(path):
+              conn = http.client.HTTPConnection('127.0.0.1', 18090, timeout=15)
+              try:
+                  conn.request('GET', path, headers={'Host': 'portal.test'})
+                  response = conn.getresponse()
+                  payload = response.read()
+                  assert response.status in (200, 301, 302, 303, 307, 308), (path, response.status)
+                  if path == '/healthz':
+                      assert response.status == 200
+                      assert json.loads(payload)['status'] == 'ok'
+              finally:
+                  conn.close()
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+              list(pool.map(check, routes * 20))
+          print('100 requisições de fumaça concluídas')
+          PY
+          docker stats --no-stream kl-test-portal
+          docker inspect -f '{{.State.Running}} {{.State.OOMKilled}}' kl-test-portal | grep -Fx 'true false'
+          docker exec kl-test-portal sh -c 'if [ -r /sys/fs/cgroup/memory.peak ]; then cat /sys/fs/cgroup/memory.peak; fi'
+      - name: Diagnóstico
+        if: always()
+        run: |
+          docker logs kl-test-portal || true
+          docker inspect -f '{{json .State}}' kl-test-portal || true
+      - name: Limpar ambiente de teste
+        if: always()
+        run: |
+          docker rm -f kl-test-portal kl-test-db || true
+          docker network rm kl-homologacao || true
